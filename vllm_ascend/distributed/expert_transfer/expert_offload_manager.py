@@ -7,7 +7,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from itertools import takewhile
+from itertools import accumulate, takewhile
+from threading import Event
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -23,6 +24,7 @@ from .lrc_policy import LRCExpertCachePolicy
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
+    from vllm_ascend.distributed.expert_transfer.ep_offload import _EPGraphCallback
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 ACL_MEMCPY_DEVICE_TO_HOST = 2
@@ -80,6 +82,17 @@ class HostExpertStore:
             # Own the CPU bytes independently of the checkpoint mmap.
             self.tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
 
+    @staticmethod
+    def allocate_rows(count: int, width: int) -> PreparedExpertTensor:
+        # Keep pinned allocation rounding bounded even for non-power-of-two capacities.
+        chunks = tuple(
+            torch.empty(
+                (min(EXPERTS_PER_HOST_CHUNK, count - start), width), dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+            for start in range(0, count, EXPERTS_PER_HOST_CHUNK)
+        )
+        return PreparedExpertTensor(chunks[0], width, chunks[1:])
+
     def convert_to_native_layout(self, adapter, device) -> None:
         """Convert each expert once, retaining its complete physical storage on CPU.
 
@@ -111,23 +124,7 @@ class HostExpertStore:
                 if expert_id > 0 and expert_bytes != prepared[name].expert_bytes:
                     raise ValueError(f"inconsistent native expert storage size for {name} of expert {expert_id}")
                 if expert_id == 0:
-                    # The host allocator rounds large pinned allocations up to a
-                    # power of two. Splitting 288 experts into 32-expert chunks
-                    # avoids reserving space for 512 experts in every GLM layer.
-                    host_chunks = tuple(
-                        torch.empty(
-                            (min(EXPERTS_PER_HOST_CHUNK, self.num_experts - start), expert_bytes),
-                            dtype=torch.uint8,
-                            device="cpu",
-                            pin_memory=True,
-                        )
-                        for start in range(0, self.num_experts, EXPERTS_PER_HOST_CHUNK)
-                    )
-                    prepared[name] = PreparedExpertTensor(
-                        data=host_chunks[0],
-                        expert_bytes=expert_bytes,
-                        extra_data=host_chunks[1:],
-                    )
+                    prepared[name] = self.allocate_rows(self.num_experts, expert_bytes)
                 # ACL reads the storage as bytes, never interpreting NZ as ND.
                 chunk, row = prepared[name].source_chunk(expert_id)
                 error = acl.rt.memcpy(
@@ -149,6 +146,10 @@ class HostExpertStore:
 
 class LayerOffloadBinding:
     """Constructed with its target layer; the runner adopts it after loading."""
+
+    ep = False
+    # Internal slot-order control for deterministic eviction comparisons.
+    use_lrc = True
 
     def __init__(
         self,
@@ -189,7 +190,7 @@ class LayerOffloadBinding:
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
-        self.adapter = MXFPExpertAdapter(layer, quant_scheme)
+        self.adapter = self._create_adapter(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
         self.slot_to_expert: tuple[int, ...]
         self.manager: ExpertOffloadManager | None = None
@@ -221,13 +222,11 @@ class LayerOffloadBinding:
             return self.manager.dspark_expert_pool
         return None
 
+    def _create_adapter(self, layer, quant_scheme):
+        return MXFPExpertAdapter(layer, quant_scheme)
+
     def initialize_storage(self, layer) -> None:
-        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
-        self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
-        if self.device.type == "npu":
-            torch.npu.current_stream(self.device).synchronize()
-            self.host_store.convert_to_native_layout(self.adapter, self.device)
-        self.mapping = ExpertMapBuffer(self.num_experts, self.device)
+        self._initialize_weights(layer)
         # Capturable descriptors bound route entries by the resident capacity.
         self.topk_ids_cpu = torch.empty(
             self.num_slots, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
@@ -243,6 +242,14 @@ class LayerOffloadBinding:
         for name, tensor in self.resident.items():
             getattr(layer, name).data = tensor
         self.slot_to_expert = tuple(range(self.num_slots))
+
+    def _initialize_weights(self, layer) -> None:
+        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
+        self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
+        if self.device.type == "npu":
+            torch.npu.current_stream(self.device).synchronize()
+            self.host_store.convert_to_native_layout(self.adapter, self.device)
+        self.mapping = ExpertMapBuffer(self.num_experts, self.device)
 
     def prepare(self, layer, topk_ids, topk_weights=None):
         # Loading attaches the manager and creates the map before any forward.
@@ -306,9 +313,12 @@ class LayerOffloadBinding:
         slot_to_expert = list(self.slot_to_expert)
         missing_expert_ids = sorted(selected_expert_ids - set(slot_to_expert))
         # Keep hits and evict the coldest unneeded resident experts.
-        victims = self.lrc.choose_victims(
-            0, dict(enumerate(slot_to_expert)), selected_expert_ids, len(missing_expert_ids)
-        )
+        if not self.use_lrc:
+            victims = [e for e in slot_to_expert if e not in selected_expert_ids]
+        else:
+            victims = self.lrc.choose_victims(
+                0, dict(enumerate(slot_to_expert)), selected_expert_ids, len(missing_expert_ids)
+            )
         expert_to_slot = {expert_id: slot for slot, expert_id in enumerate(slot_to_expert)}
         replaceable_slots = [expert_to_slot[expert_id] for expert_id in victims]
         if len(missing_expert_ids) > len(replaceable_slots):
@@ -386,7 +396,7 @@ class LayerOffloadBinding:
             logger.exception("Expert offload graph callback failed for %s; terminating worker", self.layer_name)
             os._exit(1)
 
-    def prepare_graph(self, topk_ids, topk_weights=None):
+    def _stage_routes(self, topk_ids, topk_weights):
         num_topk_ids = topk_ids.numel()
         # Convert on the device so D2H writes directly into pinned storage.
         self.topk_ids_cpu[:num_topk_ids].copy_(topk_ids.reshape(-1).to(self.topk_ids_cpu.dtype), non_blocking=True)
@@ -399,12 +409,15 @@ class LayerOffloadBinding:
             self.topk_weights_cpu[:num_topk_ids].copy_(topk_weights.reshape(-1).to(torch.float32), non_blocking=True)
         # Replay copies the metadata written for this batch on the execution stream.
         self.observation_tokens_cpu.copy_(self.manager.observation_tokens, non_blocking=True)
-        torch.npu._launch_host_func(torch.npu.current_stream(self.device), self.update_graph, num_topk_ids)
+
+    def prepare_graph(self, topk_ids, topk_weights=None):
+        self._stage_routes(topk_ids, topk_weights)
+        torch.npu._launch_host_func(torch.npu.current_stream(self.device), self.update_graph, topk_ids.numel())
         return cast(ExpertMapBuffer, self.mapping).remap(topk_ids)
 
 
 class FullExpertPool:
-    """Reuse two full-layer buffers, prefetching on a separate stream."""
+    """Share a logical EP layer or double-buffer MXFP prefetches."""
 
     def __init__(self):
         self.tensors: dict[str, torch.Tensor] = {}
@@ -427,6 +440,14 @@ class FullExpertPool:
                     "expert offload requires identical expert layouts for the shared full pool; "
                     f"{binding.layer_name} differs from {first_binding.layer_name}"
                 )
+        if getattr(first_binding, "ep", False):
+            # Native EP grouped matmuls use logical local rows at a fixed address.
+            self.tensors = first_binding.adapter.allocate(
+                first_binding.resident, first_binding.num_experts, first_binding.host_store
+            )
+            self.buffers = [self.tensors]
+            self.owners = [None]
+            return
         # Allocate in the scheme's native format, including scale strides.
         self.buffers = [
             first_binding.adapter.allocate_weights(
@@ -536,6 +557,12 @@ class ExpertOffloadManager:
         self.observation_tokens: torch.Tensor | None = None
         self.graph_load_stream: torch.npu.Stream | None = None
         self.graph_streams = set()
+        self.device: torch.device
+        self.ep: bool = False
+        self.decode_rows: tuple[int, ...] = ()
+        self.graph_tail: _EPGraphCallback | None = None
+        self.graph_failed = False
+        self.graph_done: Event
 
     @property
     def has_prefill(self):
@@ -572,6 +599,15 @@ class ExpertOffloadManager:
             or self._verify_graph_eligible(batch_state, num_speculative_tokens=pool.num_speculative_tokens)
         )
 
+    def prepare_decode_rows(self, batch_state, is_dummy: bool) -> None:
+        self.decode_rows = ()
+        if batch_state is None or is_dummy or self.observation_suppressed:
+            return
+        ends = accumulate(batch_state.num_scheduled_tokens)
+        self.decode_rows = tuple(
+            int(end) - 1 for end, prefill in zip(ends, batch_state.is_prefilling_np, strict=True) if not prefill
+        )
+
     def can_dispatch_graph(self, uniform_token_count: int | None) -> bool:
         return self.dspark_expert_pool is None or uniform_token_count in (None, 1) or self.verify_graph_eligible
 
@@ -587,7 +623,9 @@ class ExpertOffloadManager:
     ) -> BatchExecutionDescriptor:
         # Pool graphs capture pure verification routing. Recheck the current
         # batch before selecting one, including prefill promoted to decode.
-        if not self.can_dispatch_graph(uniform_token_count):
+        if (
+            self.ep and (self.has_prefill or uniform_token_count != 1 or num_ubatches != 1)
+        ) or not self.can_dispatch_graph(uniform_token_count):
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.NONE,
                 num_tokens=num_tokens,
@@ -614,9 +652,14 @@ class ExpertOffloadManager:
 
     def shutdown(self) -> None:
         self.unsubscribe_graph_streams()
+        self.graph_tail = None
+        self.graph_load_stream = None
         self.dspark_expert_pool = None
 
     def capture_stream(self, _desc):
+        # MRV2 calls this once per captured descriptor. Leave earlier
+        # graphs' final callbacks intact when beginning another capture.
+        self.graph_tail = None
         # Use the actual NPU stream rather than torch_cuda_wrapper's CUDA cache.
         stream = torch.npu.current_stream(self.device)
         if stream not in self.graph_streams:
@@ -634,6 +677,7 @@ class ExpertOffloadManager:
         """Bound distinct routes by the padded size, including dummy/padding rows."""
         return (
             bool(self.bindings)
+            and (not self.ep or (desc.uniform_token_count == 1 and getattr(desc, "num_ubatches", 1) == 1))
             and desc.uniform_token_count is not None
             and desc.uniform_token_count > 0
             and desc.num_tokens % desc.uniform_token_count == 0
@@ -641,7 +685,7 @@ class ExpertOffloadManager:
         )
 
     def prepare_graph_capture(self, graph_manager, needs_capture) -> None:
-        if self.dspark_expert_pool is not None:
+        if self.ep or self.dspark_expert_pool is not None:
             dispatch_fn = graph_manager.dispatch
             # Keep the policy local to this target graph manager. Repeated
             # initialization must not add another check to every dispatch.
@@ -674,7 +718,22 @@ class ExpertOffloadManager:
         # A prompt tail can replay a decode graph even when has_prefill is True.
         self.full_pool.drain()
         self.full_pool.graph_residency_pending = True
-        return replay_fn(*args, **kwargs)
+        if not self.ep:
+            return replay_fn(*args, **kwargs)
+        # MRV2 can enqueue another step immediately. Release the GIL while the
+        # last callback finishes before reusing pinned buffers or the slot map.
+        if self.graph_failed:
+            raise RuntimeError("EP graph replay failed, reload the worker")
+        self.graph_done.clear()
+        try:
+            result = replay_fn(*args, **kwargs)
+            if not self.graph_done.wait(timeout=60):
+                raise RuntimeError("timed out waiting for EP expert offload graph callbacks")
+        except BaseException:
+            # A late callback must never release a subsequent replay.
+            self.graph_failed = True
+            raise
+        return result
 
     def capture(self, capture_fn, *args, **kwargs):
         self.prepare_cache_observation(0, has_prefill=False)
@@ -701,17 +760,29 @@ class ExpertOffloadManager:
             self.observation_tokens.fill_(num_observed_tokens)
 
     def initialize(self, model) -> None:
-        self.bindings = {
-            binding.layer_name: binding
-            for layer in model.modules()
-            if (binding := getattr(layer, "_expert_offload_binding", None)) is not None
-        }
+        self.bindings = {}
+        layers = []
+        for layer in model.modules():
+            binding = getattr(layer, "_expert_offload_binding", None)
+            if binding is None:
+                continue
+            if binding.layer_name in self.bindings:
+                raise ValueError(f"duplicate expert offload layer name: {binding.layer_name}")
+            self.bindings[binding.layer_name] = binding
+            layers.append(layer)
         if not self.bindings:
             raise ValueError("expert offload is enabled but found no layers with expert offload bindings")
         for binding in self.bindings.values():
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
-        device = next(iter(self.bindings.values())).device
+        first = next(iter(self.bindings.values()))
+        self.ep = first.ep
+        if self.ep:
+            self.graph_done = Event()
+            for layer in layers:
+                for name, tensor in self.full_pool.tensors.items():
+                    getattr(layer, name).data = tensor
+        device = first.device
         self.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
 
     def initialize_dspark_expert_pool(self, runner: NPUModelRunner) -> None:

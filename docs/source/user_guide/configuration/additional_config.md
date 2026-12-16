@@ -77,24 +77,70 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | MoE expert offload on A2 with EP or a single A5, with optional DSpark routing on A5. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload keeps part of the MoE expert weights in CPU memory
-and loads selected experts onto the device. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+Expert offload keeps some routed expert weights in pinned CPU memory to free HBM.
+It requires Model Runner V2. On a single Ascend 950 (A5), use compatible MXFP expert
+layers with tensor, data, pipeline, expert and context parallelism disabled.
+On Ascend A2, use W8A8 Dynamic INT8 experts with expert parallelism (EP).
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
+| `num_device_experts` | int or null | `null` | Required when enabled. Resident slots per layer on each rank. Use at least TopK and fewer than the local expert count (the total expert count on A5). |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+**Ascend A2 with EP**
+
+For example, on four A2 devices, configure 24 slots per rank for a compatible
+checkpoint with more than 24 local experts and TopK at most 24.
+
+```bash
+vllm serve "$MODEL" --quantization ascend --tensor-parallel-size 4 --enable-expert-parallel \
+    --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":24}}' \
+    --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4]}'
+```
+
+For eager execution, replace the compilation option with `--enforce-eager`.
+Both modes accept `--async-scheduling` or `--no-async-scheduling`.
+For uniform decode with one token per request, the runner retains only
+configured graph sizes that fit every offloaded layer. The upper bound in
+rows is the minimum of `num_device_experts // top_k` across those layers.
+The bound applies to the **padded** token count. For example, 24 slots and
+TopK 6 allow up to four rows. With the sizes above, three requests may use
+the four-row graph. If the next configured size exceeds the bound, the batch
+runs eagerly. This graph decision applies to all ranks. In eager decode,
+each rank can still use its slots if its active local experts fit. The
+slot count does not set a concurrency limit.
+
+After native dispatch, each rank loads the active experts into their local
+rows. Prefill, mixed batches and local overflow use a full layer buffer.
+Eviction protects current hits. Only real decode rows contribute to LRC
+history, even when the graph executes padding rows.
+
+For a layer with `N` local experts, `S` slots and `B` physical bytes per pair of
+NZ matrices including padding, budget `(N - S) * B` pinned host bytes and
+`S * B` resident HBM bytes per rank. Sum these costs across layers and multiply
+host usage by the ranks on the host. Each rank also needs one shared `N * B`
+HBM buffer, all local scales and offsets, and room for temporary conversion,
+allocator rounding, other model weights, communication, graphs and KV cache.
+Check the host memory and locked-memory limits before increasing offload.
+
+Use a per-expert checkpoint and equal, contiguous EP partitions in native
+AllGather order. The current path requires tensor parallel size between 2 and
+15, with data, pipeline and context parallel sizes of one. Leave speculative
+decoding, EPLB, fused MC2, overlapping forwards, sleep mode and other weight
+offload mechanisms disabled. Invalid capacity, missing shards, incompatible
+mappings and inconsistent NZ layouts fail at startup. Restart the workers
+after a transfer error.
+
+**Ascend 950 with DSpark**
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be

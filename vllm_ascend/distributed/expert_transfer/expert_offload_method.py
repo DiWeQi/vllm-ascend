@@ -27,7 +27,11 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
                 "selected quantization method does not support expert offload; "
                 "a supported Ascend quantized routed-expert scheme is required"
             )
-        if native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
+        if getattr(moe_config, "ep_size", 1) > 1:
+            scheme = native_method.quant_method
+            if scheme.quant_type != QuantType.W8A8 or getattr(scheme, "act_quant_type", None) != torch.int8:
+                raise ValueError("EP expert offload requires W8A8 Dynamic INT8")
+        elif native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
             raise ValueError(
                 f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {native_method.quant_method.quant_type}"
             )
@@ -46,6 +50,9 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
         shared_experts=None,
         shared_experts_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # EP dispatch consumes the original global routes and native expert map.
+        if layer._expert_offload_binding.ep is True:
+            return super().apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
         original_comm = _EXTRA_CTX.moe_comm_method
         try:
             execution_layer, physical_topk_ids, execution_weights, execution_comm = (

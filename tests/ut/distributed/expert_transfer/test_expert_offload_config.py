@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from pydantic import TypeAdapter
 
 from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
@@ -14,7 +17,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
 
 @pytest.fixture(autouse=True)
 def a5_hardware(monkeypatch):
-    profile = SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED)
+    profile = get_hardware_profile(AscendDeviceType.A5)
     monkeypatch.setattr(
         "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile", lambda: profile
     )
@@ -207,3 +210,34 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
+
+
+class TestEpConfig(unittest.TestCase):
+    def test_device_and_parallel_boundaries(self):
+        for hardware, tp, ep, draft, error in (
+            (AscendDeviceType.A2, 2, True, None, None),
+            (AscendDeviceType.A2, 15, True, None, None),
+            (AscendDeviceType.A2, 16, True, None, "AllGather"),
+            (AscendDeviceType.A2, 1, True, None, "tensor_parallel_size"),
+            (AscendDeviceType.A2, 4, False, None, "expert parallelism"),
+            (AscendDeviceType.A2, 4, True, object(), "speculative"),
+            (AscendDeviceType.A3, 4, True, None, "Ascend A2"),
+            (AscendDeviceType.A5, 1, True, None, "enable_expert_parallel"),
+        ):
+            with (
+                self.subTest(hardware=hardware, tp=tp, ep=ep, draft=draft),
+                patch(
+                    "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(hardware),
+                ),
+            ):
+                vc, ac = make_configs()
+                vc.parallel_config.tensor_parallel_size = tp
+                vc.parallel_config.enable_expert_parallel = ep
+                vc.speculative_config = draft
+                options = ExpertOffloadConfig(enabled=True, num_device_experts=2)
+                if error is None:
+                    validate_expert_offload_config(options, vc, ac)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        validate_expert_offload_config(options, vc, ac)

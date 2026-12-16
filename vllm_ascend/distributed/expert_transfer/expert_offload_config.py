@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -36,8 +36,19 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
         return
-    if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
-        raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
+    profile = get_current_hardware_profile()
+    parallel_config = vllm_config.parallel_config
+    ep = profile.supports(HardwareCapability.W8A8_EP_OFFLOAD)
+    if not ep and profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+        raise ValueError("expert offload requires Ascend A2 with EP or single-device Ascend 950 (A5)")
+    if ep:
+        if not parallel_config.enable_expert_parallel or parallel_config.tensor_parallel_size <= 1:
+            raise ValueError("A2 expert offload requires expert parallelism with tensor_parallel_size > 1")
+        if vllm_config.speculative_config is not None or pool_enabled:
+            raise ValueError("A2 expert offload requires exact routing without speculative decoding or DSpark")
+        # At this size the A2 communication policy may select MC2 for small batches.
+        if parallel_config.tensor_parallel_size >= 16:
+            raise ValueError("A2 expert offload requires AllGather routing, which is not guaranteed for EP >= 16")
     if not vllm_config.model_config.enforce_eager:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
@@ -54,7 +65,6 @@ def validate_expert_offload_config(
         raise ValueError(
             "expert offload has no sleep/wake protocol for resident slots and graph buffers; disable sleep mode"
         )
-    parallel_config = vllm_config.parallel_config
     for name in (
         "tensor_parallel_size",
         "data_parallel_size",
@@ -62,13 +72,16 @@ def validate_expert_offload_config(
         "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ):
+        if ep and name == "tensor_parallel_size":
+            continue
         if getattr(parallel_config, name) != 1:
             raise ValueError(f"expert offload uses worker-local expert ownership and requires {name}=1")
     conflicts = {
-        "enable_expert_parallel": "expert slots do not implement distributed expert ownership",
         "enable_eplb": "external expert remapping is not coordinated with the residency map",
         "enable_dbo": "overlapping forwards cannot share the serialized expert pool",
     }
+    if not ep:
+        conflicts["enable_expert_parallel"] = "single-device expert slots do not implement distributed ownership"
     for name, reason in conflicts.items():
         if getattr(parallel_config, name, False):
             raise ValueError(f"expert offload does not support {name}: {reason}; disable {name}")

@@ -647,7 +647,7 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Per-worker expert slots for A2 EP or single-device A5 offload."""
 
     enabled: bool = False
     num_device_experts: int | None = Field(default=None, gt=0)
