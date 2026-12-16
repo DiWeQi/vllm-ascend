@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from pydantic import TypeAdapter
 
 from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
@@ -207,3 +209,32 @@ def test_pool_validation_runs_during_config_derivation():
 def test_cache_tuning_is_not_public_config(field, value):
     with pytest.raises(ValueError, match=field):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
+
+
+class TestEpConfig(unittest.TestCase):
+    def test_config(self):
+        profile = SimpleNamespace(
+            device_adaptor_family=DeviceAdaptorFamily.STANDARD,
+            supports=lambda cap: cap == HardwareCapability.W8A8_EP_OFFLOAD,
+        )
+        with patch(
+            "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile",
+            return_value=profile,
+        ):
+            for tp, ep, draft, valid in (
+                (4, True, None, True),
+                (1, True, None, False),
+                (4, False, None, False),
+                (4, True, object(), False),
+            ):
+                with self.subTest(tp=tp, ep=ep, draft=draft):
+                    vc, ac = make_configs()
+                    vc.parallel_config.tensor_parallel_size = tp
+                    vc.parallel_config.enable_expert_parallel = ep
+                    vc.speculative_config = draft
+                    options = ExpertOffloadConfig(enabled=True, num_device_experts=2)
+                    if valid:
+                        validate_expert_offload_config(options, vc, ac)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "A2"):
+                            validate_expert_offload_config(options, vc, ac)

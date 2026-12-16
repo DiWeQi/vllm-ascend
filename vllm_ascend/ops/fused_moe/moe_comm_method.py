@@ -180,6 +180,11 @@ class MoECommMethod(ABC):
         )
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
 
+        # Only dispatch knows the active local rows. Keep both GMMs and combine native.
+        binding = getattr(fused_experts_input.layer, "_ep_offload", None)
+        if binding is not None:
+            binding.prepare_dispatched(fused_experts_input, token_dispatch_output)
+
         mlp_compute_input = build_mlp_compute_input(
             fused_experts_input=fused_experts_input,
             token_dispatch_output=token_dispatch_output,

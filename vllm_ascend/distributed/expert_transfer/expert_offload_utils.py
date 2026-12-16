@@ -117,6 +117,8 @@ def prepare_batch(runner: NPUModelRunner, batch_state) -> None:
         # Dummy/profile forwards must not become routing history.
         has_prefill = batch_state is None or batch_state.has_prefill
         is_dummy = runner.model_state.kvpp_is_dummy_run
+        if expert_offload_manager.ep:
+            expert_offload_manager.prepare_decode_rows(batch_state, is_dummy)
         num_tokens = getattr(batch_state, "num_tokens", 0) if not has_prefill and not is_dummy else 0
         expert_offload_manager.prepare_cache_observation(num_tokens, has_prefill=has_prefill)
 

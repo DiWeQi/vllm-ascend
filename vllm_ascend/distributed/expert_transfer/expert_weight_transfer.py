@@ -4,6 +4,7 @@ from __future__ import annotations
 import torch
 
 ACL_MEMCPY_HOST_TO_DEVICE = 1
+ACL_MEMCPY_DEVICE_TO_HOST = 2
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 
 
@@ -28,28 +29,10 @@ class TorchExpertTransfer:
             raise ValueError("resident weights are required for device-to-device expert copies")
         is_npu = torch.device(device).type == "npu"
         if is_npu:
-            # Keep ACL optional for disabled offload and CPU-only tests.
-            import acl  # type: ignore[import-not-found]
-
             copy_parameters = TorchExpertTransfer._copy_parameters(
                 host_store, destination_weights, expert_loads, resident_weights, resident_loads
             )
-            synchronize = stream is None
-            stream = stream if stream is not None else torch.npu.current_stream(device)
-            try:
-                for dst_ptr, src_ptr, expert_bytes, direction in copy_parameters:
-                    error = acl.rt.memcpy_async(
-                        dst_ptr, expert_bytes, src_ptr, expert_bytes, direction, stream.npu_stream
-                    )
-                    if error:
-                        kind = "host" if direction == ACL_MEMCPY_HOST_TO_DEVICE else "device"
-                        raise RuntimeError(f"asynchronous expert {kind} copy failed: ACL error {error}")
-            except BaseException:
-                # A failed partial batch must be drained before the pool can be reused.
-                stream.synchronize()
-                raise
-            if synchronize:
-                stream.synchronize()
+            TorchExpertTransfer._submit(copy_parameters, device, stream)
             return
 
         # CPU contract tests use the exact scheme without NPU native storage.
@@ -61,6 +44,53 @@ class TorchExpertTransfer:
             for source_slot, destination_slot in resident_loads:
                 for name, tensor in resident_weights.items():
                     destination_weights[name][destination_slot].copy_(tensor[source_slot])
+
+    @staticmethod
+    def _submit(copy_parameters, device, stream=None):
+        import acl  # type: ignore[import-not-found]
+
+        synchronize = stream is None
+        stream = stream if stream is not None else torch.npu.current_stream(device)
+        try:
+            for dst_ptr, src_ptr, expert_bytes, direction in copy_parameters:
+                error = acl.rt.memcpy_async(dst_ptr, expert_bytes, src_ptr, expert_bytes, direction, stream.npu_stream)
+                if error:
+                    kind = "host" if direction == ACL_MEMCPY_HOST_TO_DEVICE else "device"
+                    raise RuntimeError(f"asynchronous expert {kind} copy failed: ACL error {error}")
+        except BaseException:
+            # A failed partial batch must be drained before the pool can be reused.
+            stream.synchronize()
+            raise
+        if synchronize:
+            stream.synchronize()
+
+    @staticmethod
+    def exchange(store, pool, resident, host_loads, hits, evictions, device, *, initialize=False):
+        """Order pool reads, victim writeback and slot refill on a single stream.
+
+        Each eviction names a host row, a device slot and the incoming logical
+        expert. Initial partitioning reads both destinations from the native pool.
+        """
+        copies = TorchExpertTransfer._copy_parameters(store, pool, host_loads, resident, hits)
+        for name, prepared in store.prepared.items():
+            width = prepared.expert_bytes
+            source = pool[name].data_ptr()
+            slots = resident[name].data_ptr()
+            if initialize:
+                size = resident[name].shape[0] * width
+                copies.append((slots, source, size, ACL_MEMCPY_DEVICE_TO_DEVICE))
+                offset = size
+                for chunk in (prepared.data, *prepared.extra_data):
+                    size = chunk.numel()
+                    copies.append((chunk.data_ptr(), source + offset, size, ACL_MEMCPY_DEVICE_TO_HOST))
+                    offset += size
+            for host_row, slot, expert in evictions:
+                chunk, row = prepared.source_chunk(host_row)
+                victim = slots + slot * width
+                copies.append((chunk.data_ptr() + row * width, victim, width, ACL_MEMCPY_DEVICE_TO_HOST))
+                copies.append((victim, source + expert * width, width, ACL_MEMCPY_DEVICE_TO_DEVICE))
+        if copies:
+            TorchExpertTransfer._submit(copies, device)
 
     @staticmethod
     def _copy_parameters(host_store, destination_weights, expert_loads, resident_weights, resident_loads):
